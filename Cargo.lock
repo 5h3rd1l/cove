@@ -474,6 +474,7 @@ dependencies = [
  "unicode-width",
  "url",
  "walkdir",
+ "zstd",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
@@ -209,14 +209,34 @@ pub(super) fn json_file_has_parse_errors(path: &Path) -> bool {
     serde_json::from_slice::<Value>(&data).is_err()
 }
 
+/// Open a JSONL session file, decompressing it if the agent has packed it
+/// away as `.jsonl.zst` (Codex does this to older sessions).
+pub(super) fn open_jsonl(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let file = fs::File::open(path)?;
+    if path.extension().is_some_and(|e| e == "zst") {
+        Ok(Box::new(BufReader::new(zstd::Decoder::new(file)?)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
+
+/// `path` without a trailing `.zst`.
+pub(super) fn uncompressed_name(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|e| e == "zst") {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn jsonl_health(path: &Path) -> JsonlHealth {
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(file) = open_jsonl(path) else {
         return JsonlHealth::Invalid;
     };
     let mut valid_rows = 0usize;
     let mut malformed_rows = 0usize;
     let mut valid_after_last_malformed = false;
-    for line in BufReader::new(file).lines() {
+    for line in file.lines() {
         let Ok(line) = line else {
             return JsonlHealth::Invalid;
         };
@@ -294,7 +314,8 @@ pub(super) fn fallback_session_id(path: &Path) -> String {
 }
 
 pub(super) fn codex_session_id_from_path(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let name = uncompressed_name(path);
+    let stem = name.file_stem()?.to_str()?;
     let candidate = stem.get(stem.len().saturating_sub(36)..)?;
     is_uuid_like(candidate).then(|| candidate.to_string())
 }
@@ -389,7 +410,7 @@ pub(super) fn raw_stats_for_tree(
     let mut total_bytes = 0;
     for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some(extension) {
+        if uncompressed_name(path).extension().and_then(|e| e.to_str()) != Some(extension) {
             continue;
         }
         if seen.insert(path.to_path_buf()) {

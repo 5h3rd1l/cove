@@ -32,6 +32,7 @@ terminal-light = "1.9"
 unicode-width = "0.2"
 url = "2.5"
 walkdir = "2.5"
+zstd = "0.13"
 
 [dev-dependencies]
 chrono-tz = "0.10"

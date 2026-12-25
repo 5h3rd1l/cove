@@ -11,8 +11,8 @@ use crate::model::{RawAdapterStats, Session, file_mtime_seconds, file_timestamp,
 
 use super::shared::{
     SessionFileScan, build_resume_command, codex_session_id_from_path, content_texts,
-    fallback_session_id, incremental_parse_jsonl, incremental_scan, parse_timestamp_seconds,
-    raw_stats_for_tree, string_at,
+    fallback_session_id, incremental_parse_jsonl, incremental_scan, open_jsonl,
+    parse_timestamp_seconds, raw_stats_for_tree, string_at, uncompressed_name,
 };
 use super::{Adapter, IncrementalScan, KnownSessions, SessionCallback};
 
@@ -60,7 +60,7 @@ impl CodexAdapter {
         path: &Path,
         thread_names: &HashMap<String, String>,
     ) -> Option<Session> {
-        let file = fs::File::open(path).ok()?;
+        let file = open_jsonl(path).ok()?;
         let mut session_id = codex_session_id_from_path(path).unwrap_or_default();
         let mut directory = String::new();
         let mut messages = Vec::new();
@@ -68,7 +68,7 @@ impl CodexAdapter {
         let mut response_user_prompts = Vec::new();
         let mut yolo = false;
 
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        for line in file.lines().map_while(Result::ok) {
             if line.trim().is_empty() {
                 continue;
             }
@@ -198,8 +198,8 @@ impl CodexAdapter {
         if let Some(session_id) = codex_session_id_from_path(path) {
             return session_id;
         }
-        if let Ok(file) = fs::File::open(path) {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if let Ok(file) = open_jsonl(path) {
+            for line in file.lines().map_while(Result::ok) {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -235,7 +235,7 @@ impl CodexAdapter {
                 continue;
             };
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            if uncompressed_name(path).extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
             let session_id = self.session_id_from_file(path);
@@ -751,5 +751,31 @@ mod tests {
         assert!(emitted.is_empty());
         assert!(streaming_scan.new_or_modified.is_empty());
         assert!(streaming_scan.deleted_ids.is_empty());
+    }
+
+    #[test]
+    fn reads_compressed_sessions() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let rows = [
+            json!({"type": "session_meta", "payload": {"cwd": "/work/app"}}),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Old prompt"}}),
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+        let id = "01a11121-76fa-7581-9ca9-6c08500c8e34";
+        fs::write(
+            sessions_dir.join(format!("rollout-2026-10-06T17-12-48-{id}.jsonl.zst")),
+            zstd::encode_all(rows.as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+        let adapter = CodexAdapter::new(sessions_dir, temp.path().join("session_index.jsonl"));
+
+        let scan = adapter.find_sessions_incremental(&KnownSessions::new());
+
+        assert_eq!(scan.new_or_modified.len(), 1);
+        assert_eq!(scan.new_or_modified[0].id, id);
+        assert_eq!(scan.new_or_modified[0].title, "Old prompt");
     }
 }
