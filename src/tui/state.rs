@@ -2,6 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
+use chrono::Local;
+
 use crate::adapters::{KnownSessions, adapter_for};
 use crate::config::{AGENT_ORDER, is_agent};
 use crate::model::Session;
@@ -82,6 +84,15 @@ pub(super) enum Focus {
     Sidebar,
 }
 
+/// How to group chats in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum GroupBy {
+    #[default]
+    None,
+    Day,
+    Week,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum EditTarget {
     Chat { id: String, original: String },
@@ -94,11 +105,20 @@ pub(super) struct Edit {
     pub(super) line: LineEdit,
 }
 
-/// "Move chat to workspace" dialog.
+/// What a picker dialog chooses between.
+#[derive(Debug, Clone)]
+pub(super) enum PickerKind {
+    /// Move this chat to a workspace.
+    Move { session_id: String },
+    /// Exclude a folder, or include an excluded one again.
+    Exclude,
+}
+
+/// "Move chat to workspace" and "Excluded folders" dialogs.
 #[derive(Debug, Clone)]
 pub(super) struct Picker {
-    pub(super) session_id: String,
-    /// (workspace id or `NONE`, label)
+    pub(super) kind: PickerKind,
+    /// (workspace id or `NONE`, label), or (folder, label)
     pub(super) items: Vec<(String, String)>,
     pub(super) selected: usize,
 }
@@ -185,6 +205,8 @@ pub(super) struct AppState {
     pub(super) theme: Theme,
     pub(super) ws: Workspaces,
     live_ids: HashSet<String>,
+    /// Chats per agent that sit in an excluded folder.
+    hidden: BTreeMap<String, usize>,
     counts: BTreeMap<String, usize>,
     pub(super) show_sidebar: bool,
     results_top: Cell<usize>,
@@ -196,6 +218,7 @@ pub(super) struct AppState {
     scratch_requested: Option<ScratchRequest>,
     pub(super) drag: Option<Drag>,
     pub(super) last_click: Option<(std::time::Instant, u16, u16)>,
+    pub(super) group_by: GroupBy,
     search_generation: u64,
     applied_search_generation: u64,
     search_requested: bool,
@@ -239,6 +262,11 @@ impl AppState {
         let ws = Workspaces::in_memory();
         #[cfg(not(test))]
         let ws = Workspaces::load();
+        let group_by = match ws.group_by() {
+            "day" => GroupBy::Day,
+            "week" => GroupBy::Week,
+            _ => GroupBy::None,
+        };
         let mut state = Self {
             engine,
             preview_cache: RefCell::new(None),
@@ -261,6 +289,7 @@ impl AppState {
             theme,
             ws,
             live_ids: HashSet::new(),
+            hidden: BTreeMap::new(),
             counts: BTreeMap::new(),
             show_sidebar: true,
             results_top: Cell::new(0),
@@ -272,6 +301,7 @@ impl AppState {
             scratch_requested: None,
             drag: None,
             last_click: None,
+            group_by,
             search_generation: 0,
             applied_search_generation: 0,
             search_requested: false,
@@ -382,21 +412,17 @@ impl AppState {
 
     // ---- workspaces ----------------------------------------------------
 
-    /// Chats in a workspace can be anywhere in the ranking, so a workspace
-    /// view fetches far more than the default 100 before filtering.
     fn search_limit(&self) -> usize {
-        if self.ws.scope() == ALL && !self.ws.has_hidden() {
-            100
-        } else {
-            10_000
-        }
+        10_000
     }
 
     /// Keep what belongs in the open view. Deleted chats only show in the
     /// Deleted view.
     fn scoped(&self, mut sessions: Vec<Session>) -> Vec<Session> {
         let scope = self.ws.scope();
-        sessions.retain(|session| !self.ws.is_purged(&session.id));
+        sessions.retain(|session| {
+            !self.ws.is_purged(&session.id) && !self.ws.is_excluded(&session.directory)
+        });
         if scope == TRASH {
             sessions.retain(|session| self.ws.is_trashed(&session.id));
             return sessions;
@@ -407,9 +433,7 @@ impl AppState {
             return sessions;
         }
         sessions.retain(|session| !self.ws.is_trashed(&session.id));
-        if scope == ALL {
-            sessions.truncate(100);
-        } else {
+        if scope != ALL {
             sessions.retain(|session| self.ws.ws_of(&session.id) == scope);
         }
         sessions
@@ -417,9 +441,16 @@ impl AppState {
 
     /// Re-read which chats exist, for the sidebar counts.
     pub(super) fn refresh_live(&mut self) {
-        self.live_ids = self
+        let (hidden, shown): (Vec<_>, Vec<_>) = self
             .engine
             .search("", None, None, 100_000)
+            .into_iter()
+            .partition(|session| self.ws.is_excluded(&session.directory));
+        self.hidden.clear();
+        for session in hidden {
+            *self.hidden.entry(session.agent).or_default() += 1;
+        }
+        self.live_ids = shown
             .into_iter()
             .map(|session| session.id)
             .filter(|id| !self.ws.is_purged(id))
@@ -429,6 +460,17 @@ impl AppState {
 
     fn recount(&mut self) {
         self.counts = self.ws.counts(&self.live_ids);
+    }
+
+    /// How many chats an agent (or all of them) has outside excluded folders.
+    pub(super) fn chat_count(&self, agent: Option<&str>) -> usize {
+        let hidden: usize = self
+            .hidden
+            .iter()
+            .filter(|(name, _)| agent.is_none_or(|agent| agent == name.as_str()))
+            .map(|(_, count)| count)
+            .sum();
+        self.engine.count_for_agent(agent).saturating_sub(hidden)
     }
 
     pub(super) fn title_of<'a>(&'a self, session: &'a Session) -> &'a str {
@@ -873,10 +915,65 @@ impl AppState {
         items.push((NONE.to_string(), "No workspace".to_string()));
         let selected = items.iter().position(|(id, _)| *id == current).unwrap_or(0);
         self.picker = Some(Picker {
-            session_id: session.id.clone(),
+            kind: PickerKind::Move {
+                session_id: session.id.clone(),
+            },
             items,
             selected,
         });
+    }
+
+    /// `Alt+E`: exclude the selected chat's folder, or bring one back.
+    pub(super) fn open_excludes(&mut self) {
+        let folder = self.selected_session().map(|s| s.directory.as_str());
+        let mut items: Vec<(String, String)> = excludable_folders(folder.unwrap_or_default())
+            .into_iter()
+            .filter(|folder| !self.ws.excluded().any(|excluded| excluded == folder))
+            .map(|folder| {
+                let label = format!("Exclude {} and everything in it", home_relative(&folder));
+                (folder, label)
+            })
+            .collect();
+        items.extend(self.ws.excluded().map(|folder| {
+            let label = format!("Include {} again", home_relative(folder));
+            (folder.to_string(), label)
+        }));
+        if items.is_empty() {
+            self.status = "no folder to exclude".to_string();
+            return;
+        }
+        self.picker = Some(Picker {
+            kind: PickerKind::Exclude,
+            items,
+            selected: 0,
+        });
+    }
+
+    /// Carry out the choice made in the picker.
+    pub(super) fn apply_picker(&mut self, picker: &Picker, index: usize) {
+        let Some((target, _)) = picker.items.get(index) else {
+            return;
+        };
+        match &picker.kind {
+            PickerKind::Move { session_id } => self.move_session_to(session_id, target),
+            PickerKind::Exclude => self.toggle_excluded(target),
+        }
+    }
+
+    fn toggle_excluded(&mut self, folder: &str) {
+        let exclude = !self.ws.excluded().any(|excluded| excluded == folder);
+        let result = self.ws.set_excluded(folder, exclude);
+        if self.report(result).is_none() {
+            return;
+        }
+        self.refresh_live();
+        let folder = home_relative(folder);
+        self.status = if exclude {
+            format!("excluded {folder} (Alt+E to include it again)")
+        } else {
+            format!("included {folder} again")
+        };
+        self.request_search_preserving_selection(false);
     }
 
     /// Delete a workspace and its chats. Nothing is lost: they all move to
@@ -929,6 +1026,63 @@ impl AppState {
         self.show_help || self.modal.is_some() || self.picker.is_some() || self.confirm.is_some()
     }
 
+    /// For each session in `visible`, the group header label to display above
+    /// it (`None` = no header; the session continues the previous group).
+    pub(super) fn group_headers(&self) -> Vec<Option<String>> {
+        group_headers_for(&self.visible, self.group_by)
+    }
+
+    /// Cycle None → Day → Week → None and announce the new mode in `status`.
+    pub(super) fn cycle_group_by(&mut self) {
+        self.group_by = match self.group_by {
+            GroupBy::None => GroupBy::Day,
+            GroupBy::Day => GroupBy::Week,
+            GroupBy::Week => GroupBy::None,
+        };
+        self.status = match self.group_by {
+            GroupBy::None => "Grouping off".to_string(),
+            GroupBy::Day => "Grouped by day".to_string(),
+            GroupBy::Week => "Grouped by week".to_string(),
+        };
+        self.results_top.set(0);
+        let key = match self.group_by {
+            GroupBy::None => "",
+            GroupBy::Day => "day",
+            GroupBy::Week => "week",
+        };
+        let _ = self.ws.set_group_by(key);
+    }
+
+    /// Map a visual screen row (0-based, within the results rows area) back to
+    /// a session index in `visible`. Returns `None` for header rows or when the
+    /// row is beyond the end of the list.
+    pub(super) fn session_at_screen_row(
+        &self,
+        top: usize,
+        end: usize,
+        screen_row: usize,
+    ) -> Option<usize> {
+        if self.group_by == GroupBy::None {
+            let idx = top + screen_row;
+            return if idx < end { Some(idx) } else { None };
+        }
+        let headers = self.group_headers();
+        let mut vrow = 0usize;
+        for idx in top..end {
+            if headers.get(idx).is_some_and(|h| h.is_some()) {
+                if vrow == screen_row {
+                    return None; // clicked a header row
+                }
+                vrow += 1;
+            }
+            if vrow == screen_row {
+                return Some(idx);
+            }
+            vrow += 1;
+        }
+        None
+    }
+
     /// The slice of results on screen. The top only moves when the selection
     /// leaves the window, so clicking a row does not make the list jump.
     pub(super) fn results_window(&self, max_rows: usize) -> (usize, usize) {
@@ -936,15 +1090,56 @@ impl AppState {
         if len == 0 || max_rows == 0 {
             return (0, 0);
         }
-        let mut top = self.results_top.get();
+
+        if self.group_by == GroupBy::None {
+            let mut top = self.results_top.get();
+            if self.selected < top {
+                top = self.selected;
+            } else if self.selected >= top + max_rows {
+                top = self.selected + 1 - max_rows;
+            }
+            top = top.min(len.saturating_sub(max_rows));
+            self.results_top.set(top);
+            return (top, (top + max_rows).min(len));
+        }
+
+        let headers = self.group_headers();
+        let count_hdrs = |a: usize, b: usize| -> usize {
+            headers[a..b.min(len)]
+                .iter()
+                .filter(|h| h.is_some())
+                .count()
+        };
+
+        let mut top = self.results_top.get().min(len.saturating_sub(1));
+
         if self.selected < top {
             top = self.selected;
-        } else if self.selected >= top + max_rows {
-            top = self.selected + 1 - max_rows;
+        } else {
+            // Scroll down until the selected session's visual row fits.
+            while top < self.selected {
+                let hdr = count_hdrs(top, self.selected);
+                if (self.selected - top) + hdr < max_rows {
+                    break;
+                }
+                top += 1;
+            }
         }
-        top = top.min(len.saturating_sub(max_rows));
+
         self.results_top.set(top);
-        (top, (top + max_rows).min(len))
+
+        // Compute end: walk forward until visual rows would exceed max_rows.
+        let mut end = top;
+        let mut visual_rows = 0usize;
+        while end < len {
+            let hdr = usize::from(headers[end].is_some());
+            if visual_rows + hdr + 1 > max_rows {
+                break;
+            }
+            visual_rows += hdr + 1;
+            end += 1;
+        }
+        (top, end)
     }
 
     pub(super) fn selected_session(&self) -> Option<&Session> {
@@ -995,7 +1190,7 @@ impl AppState {
         AGENT_ORDER
             .iter()
             .filter_map(|agent| {
-                let count = self.engine.count_for_agent(Some(agent));
+                let count = self.chat_count(Some(agent));
                 (count > 0).then_some((*agent, count))
             })
             .collect()
@@ -1126,6 +1321,36 @@ impl AppState {
         if query_has_agent_filter(&self.query) {
             self.agent_filter = None;
         }
+    }
+}
+
+/// What `Alt+E` offers to hide: the chat's folder, the folders above it (short
+/// of the home folder and the root), and `/tmp`, where apps leave many
+/// one-off chats.
+fn excludable_folders(folder: &str) -> Vec<String> {
+    let home = dirs::home_dir();
+    let mut folders: Vec<String> = std::path::Path::new(folder)
+        .ancestors()
+        .enumerate()
+        .take_while(|(depth, path)| {
+            path.parent().is_some()
+                && (*depth == 0 || home.as_deref().is_none_or(|home| !home.starts_with(path)))
+        })
+        .map(|(_, path)| path.to_string_lossy().into_owned())
+        .collect();
+    if !folders.iter().any(|folder| folder == "/tmp") {
+        folders.push("/tmp".to_string());
+    }
+    folders
+}
+
+fn home_relative(folder: &str) -> String {
+    let relative =
+        dirs::home_dir().and_then(|home| std::path::Path::new(folder).strip_prefix(home).ok());
+    match relative {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => folder.to_string(),
     }
 }
 
@@ -1329,6 +1554,38 @@ fn new_sessions_for(
         })
         .map(|(_, id)| id.clone())
         .collect()
+}
+
+fn group_headers_for(sessions: &[Session], group_by: GroupBy) -> Vec<Option<String>> {
+    if group_by == GroupBy::None {
+        return vec![None; sessions.len()];
+    }
+    let today = Local::now().date_naive();
+    let mut result = vec![None; sessions.len()];
+    let mut prev_key: Option<String> = None;
+    for (i, session) in sessions.iter().enumerate() {
+        let date = session.timestamp.date_naive();
+        let days_ago = (today - date).num_days();
+        let key = match group_by {
+            GroupBy::None => unreachable!(),
+            GroupBy::Day => match days_ago {
+                0 => "Today".to_string(),
+                1 => "Yesterday".to_string(),
+                2..=6 => session.timestamp.format("%A").to_string(),
+                _ => session.timestamp.format("%b %-d, %Y").to_string(),
+            },
+            GroupBy::Week => match days_ago {
+                0..=6 => "This Week".to_string(),
+                7..=13 => "Last Week".to_string(),
+                _ => session.timestamp.format("%B %Y").to_string(),
+            },
+        };
+        if prev_key.as_deref() != Some(&key) {
+            result[i] = Some(key.clone());
+            prev_key = Some(key);
+        }
+    }
+    result
 }
 
 #[cfg(test)]

@@ -94,6 +94,9 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> Result<Option<T
         (KeyCode::F(2), _) => state.begin_chat_edit(),
         (KeyCode::F(3), _) => state.open_picker(),
         (KeyCode::F(4), _) => state.new_workspace(),
+        (KeyCode::Char('e'), modifiers) if modifiers.contains(KeyModifiers::ALT) => {
+            state.open_excludes();
+        }
         (KeyCode::Char('m'), modifiers) if modifiers.contains(KeyModifiers::ALT) => {
             state.open_picker();
         }
@@ -214,6 +217,10 @@ fn handle_focus_key(state: &mut AppState, key: KeyEvent) -> Nav {
             }
             KeyCode::Delete if plain => {
                 state.delete_key_on_chat();
+                Nav::Handled
+            }
+            KeyCode::Char('g') if plain => {
+                state.cycle_group_by();
                 Nav::Handled
             }
             KeyCode::Esc if plain => Nav::Quit,
@@ -415,10 +422,9 @@ fn handle_picker_key(state: &mut AppState, key: KeyEvent) {
             picker.selected = (picker.selected + 1).min(last);
         }
         (KeyCode::Enter, _) => {
-            let session_id = picker.session_id.clone();
-            let target = picker.items[picker.selected].0.clone();
-            state.picker = None;
-            state.move_session_to(&session_id, &target);
+            if let Some(picker) = state.picker.take() {
+                state.apply_picker(&picker, picker.selected);
+            }
         }
         _ => {}
     }

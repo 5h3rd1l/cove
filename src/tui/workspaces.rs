@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -50,8 +50,23 @@ struct StateFile {
     /// shows them again.
     #[serde(default)]
     purged: BTreeSet<String>,
+    /// Folders whose chats are hidden everywhere in Cove.
+    #[serde(default)]
+    excluded: BTreeSet<String>,
     #[serde(default = "all_scope")]
     scope: String,
+    #[serde(default)]
+    group_by: String,
+}
+
+/// An absolute path without trailing slashes, `.` or `..`.
+fn normalize_directory(directory: &str) -> io::Result<String> {
+    let mut path = std::path::absolute(directory)?;
+    if path.components().any(|c| c == Component::ParentDir) {
+        path = path.canonicalize()?;
+    }
+    let path: PathBuf = path.components().collect();
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn all_scope() -> String {
@@ -66,7 +81,9 @@ impl Default for StateFile {
             names: BTreeMap::new(),
             trash: BTreeMap::new(),
             purged: BTreeSet::new(),
+            excluded: BTreeSet::new(),
             scope: all_scope(),
+            group_by: String::new(),
         }
     }
 }
@@ -161,6 +178,61 @@ impl Workspaces {
             return Ok(());
         }
         self.data.scope = scope.to_string();
+        self.save()
+    }
+
+    pub(super) fn excluded(&self) -> impl Iterator<Item = &str> {
+        self.data.excluded.iter().map(String::as_str)
+    }
+
+    /// Whether a chat started in `directory` is hidden. A folder covers its
+    /// subfolders, except the home folder: nearly everything lives under it,
+    /// so excluding it only hides chats started directly there.
+    pub(super) fn is_excluded(&self, directory: &str) -> bool {
+        if self.data.excluded.is_empty() || directory.is_empty() {
+            return false;
+        }
+        let directory = Path::new(directory);
+        let home = dirs::home_dir();
+        self.data.excluded.iter().map(Path::new).any(|excluded| {
+            if home.as_deref() == Some(excluded) {
+                directory == excluded
+            } else {
+                directory.starts_with(excluded)
+            }
+        })
+    }
+
+    /// Hide a folder's chats, or show them again. Returns false if nothing
+    /// changed.
+    pub(super) fn set_excluded(&mut self, directory: &str, excluded: bool) -> io::Result<bool> {
+        let directory = normalize_directory(directory)?;
+        let changed = if excluded {
+            // Entries the new one covers would only clutter the list.
+            if dirs::home_dir().as_deref() != Some(Path::new(&directory)) {
+                self.data
+                    .excluded
+                    .retain(|old| *old == directory || !Path::new(old).starts_with(&directory));
+            }
+            self.data.excluded.insert(directory)
+        } else {
+            self.data.excluded.remove(&directory)
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn group_by(&self) -> &str {
+        &self.data.group_by
+    }
+
+    pub(super) fn set_group_by(&mut self, group_by: &str) -> io::Result<()> {
+        if self.data.group_by == group_by {
+            return Ok(());
+        }
+        self.data.group_by = group_by.to_string();
         self.save()
     }
 
@@ -287,11 +359,6 @@ impl Workspaces {
 
     pub(super) fn is_purged(&self, session_id: &str) -> bool {
         self.data.purged.contains(session_id)
-    }
-
-    /// Chats or workspaces are hidden, so views must look past them.
-    pub(super) fn has_hidden(&self) -> bool {
-        !self.data.trash.is_empty() || !self.data.purged.is_empty()
     }
 
     /// Delete a chat for good. It never shows again; nothing on disk changes.
@@ -756,5 +823,36 @@ mod tests {
             !dir.path().join("cove/state.json").exists(),
             "nothing written"
         );
+    }
+
+    #[test]
+    fn excluded_folders_cover_subfolders_but_not_lookalikes() {
+        let mut ws = Workspaces::in_memory();
+        assert!(ws.set_excluded("/work/secret/", true).unwrap());
+        assert!(!ws.set_excluded("/work/secret", true).unwrap());
+        assert!(ws.is_excluded("/work/secret"));
+        assert!(ws.is_excluded("/work/secret/api"));
+        assert!(!ws.is_excluded("/work/secrets"));
+        assert!(!ws.is_excluded("/work"));
+        assert!(ws.set_excluded("/work/secret", false).unwrap());
+        assert!(!ws.is_excluded("/work/secret/api"));
+    }
+
+    #[test]
+    fn excluding_a_parent_replaces_the_folders_under_it() {
+        let mut ws = Workspaces::in_memory();
+        ws.set_excluded("/tmp/a", true).unwrap();
+        ws.set_excluded("/tmp", true).unwrap();
+        assert_eq!(ws.excluded().collect::<Vec<_>>(), ["/tmp"]);
+        assert!(ws.is_excluded("/tmp/b"));
+    }
+
+    #[test]
+    fn excluding_home_keeps_its_subfolders() {
+        let home = dirs::home_dir().unwrap();
+        let mut ws = Workspaces::in_memory();
+        ws.set_excluded(home.to_str().unwrap(), true).unwrap();
+        assert!(ws.is_excluded(home.to_str().unwrap()));
+        assert!(!ws.is_excluded(home.join("project").to_str().unwrap()));
     }
 }

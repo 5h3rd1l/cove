@@ -34,11 +34,11 @@ fn click_picker(state: &mut AppState, area: Rect, column: u16, row: u16) -> bool
     let Some(picker) = state.picker.take() else {
         return false;
     };
-    let rect = picker_rect(area, picker.items.len());
+    let rect = picker_rect(area, &picker);
     let index = row.checked_sub(rect.y + 1).map(usize::from);
     match index {
         Some(i) if contains(rect, column, row) && i < picker.items.len() => {
-            state.move_session_to(&picker.session_id, &picker.items[i].0);
+            state.apply_picker(&picker, i);
         }
         // Clicks on the border, padding or outside close the dialog.
         _ => {}
@@ -85,11 +85,15 @@ fn press(state: &mut AppState, area: Rect, column: u16, row: u16) -> bool {
 
     let rows_area = results_rows_area(layout.main.results());
     if contains(rows_area, column, row) && !state.visible.is_empty() {
-        let (top, _) = state.results_window(rows_area.height as usize);
-        let index = top + (row - rows_area.y) as usize;
+        state.focus = Focus::Chats;
+        let max_rows = rows_area.height as usize;
+        let (top, end) = state.results_window(max_rows);
+        let screen_row = (row - rows_area.y) as usize;
+        let Some(index) = state.session_at_screen_row(top, end, screen_row) else {
+            return true; // header row click — focus set, no selection change
+        };
         if index < state.visible.len() {
             // The ✕ / ↺ at the row's right edge only shows on the selected row.
-            state.focus = Focus::Chats;
             let was_selected = index == state.selected;
             let right = rows_area.right();
             let deleted_view = state.in_deleted_view();

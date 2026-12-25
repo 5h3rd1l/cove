@@ -11,7 +11,8 @@ use crate::model::Session;
 
 use super::layout::{self, MainLayout};
 use super::state::{
-    AppState, ConfirmAction, EditTarget, Focus, PendingAction, Picker, RowKind, YoloModal,
+    AppState, ConfirmAction, EditTarget, Focus, GroupBy, PendingAction, Picker, PickerKind,
+    RowKind, YoloModal,
 };
 use super::text::{
     age_style, display_width_until, line_width, search_query_spans, time_ago, truncate,
@@ -90,9 +91,7 @@ fn header_line(state: &AppState, width: u16) -> Line<'static> {
         ));
     }
 
-    let total = state
-        .engine
-        .count_for_agent(state.count_agent_filter().as_deref());
+    let total = state.chat_count(state.count_agent_filter().as_deref());
     let shown = state.visible.len();
     let counts = if shown == total {
         format!("{total} chats")
@@ -529,8 +528,13 @@ pub(super) fn results_rows_area(results: Rect) -> Rect {
 fn draw_results(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = &state.theme;
     let scope = state.ws.scope();
+    let group_suffix = match state.group_by {
+        GroupBy::None => "",
+        GroupBy::Day => " · Day",
+        GroupBy::Week => " · Week",
+    };
     let title = match scope {
-        super::workspaces::ALL => Line::from(" Chats "),
+        super::workspaces::ALL => Line::from(format!(" Chats{group_suffix} ")),
         _ => {
             let color = state
                 .ws
@@ -538,7 +542,7 @@ fn draw_results(frame: &mut Frame, area: Rect, state: &AppState) {
                 .map_or(theme.secondary, |i| theme.ws_color(i));
             Line::from(vec![
                 Span::styled(" ● ", Style::new().fg(color)),
-                Span::raw(format!("{} ", state.ws.scope_label(scope))),
+                Span::raw(format!("{}{group_suffix} ", state.ws.scope_label(scope))),
             ])
         }
     };
@@ -574,12 +578,57 @@ fn draw_results(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
     let (start, end) = state.results_window(max_rows);
+    let headers = state.group_headers();
 
-    for (screen_row, session) in state.visible[start..end].iter().enumerate() {
-        let row_y = rows_area.y + screen_row as u16;
-        let selected = start + screen_row == state.selected;
-        draw_result_row(frame, rows_area, row_y, columns, session, selected, state);
+    let mut visual_row = 0usize;
+    for (i, session) in state.visible[start..end].iter().enumerate() {
+        let session_idx = start + i;
+        if let Some(label) = &headers[session_idx] {
+            if visual_row < max_rows {
+                draw_group_header(
+                    frame,
+                    rows_area,
+                    rows_area.y + visual_row as u16,
+                    label,
+                    &state.theme,
+                );
+            }
+            visual_row += 1;
+        }
+        if visual_row < max_rows {
+            let selected = session_idx == state.selected;
+            draw_result_row(
+                frame,
+                rows_area,
+                rows_area.y + visual_row as u16,
+                columns,
+                session,
+                selected,
+                state,
+            );
+        }
+        visual_row += 1;
     }
+}
+
+fn draw_group_header(frame: &mut Frame, rows_area: Rect, row_y: u16, label: &str, theme: &Theme) {
+    if row_y >= rows_area.bottom() {
+        return;
+    }
+    use unicode_width::UnicodeWidthStr;
+    let label_w = label.width();
+    let rule_w = rows_area.width.saturating_sub(label_w as u16 + 3) as usize;
+    let spans = vec![
+        Span::styled(
+            format!("  {label} "),
+            Style::new().fg(theme.secondary).bold(),
+        ),
+        Span::styled("─".repeat(rule_w), Style::new().fg(theme.panel_border)),
+    ];
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect::new(rows_area.x, row_y, rows_area.width, 1),
+    );
 }
 
 fn draw_empty_state(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -1152,6 +1201,11 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         help_row(theme, "  Enter|Resume session"),
         help_row(theme, "  Ctrl+Y|Copy resume command"),
         help_row(theme, "  Ctrl+P|Toggle preview (Alt++ / Alt+- scrolls it)"),
+        help_row(theme, "  G|Cycle grouping: off → by day → by week"),
+        help_row(
+            theme,
+            "  Alt+E|Exclude the chat's folder, or include one again",
+        ),
         Line::raw(""),
         section("Workspaces"),
         help_row(theme, "  F2 or double-click a name|Rename the chat"),
@@ -1549,19 +1603,30 @@ fn draw_drag_ghost(frame: &mut Frame, area: Rect, state: &AppState) {
     );
 }
 
-pub(super) fn picker_rect(area: Rect, items: usize) -> Rect {
-    centered_rect(40, (items as u16 + 4).min(area.height), area)
+pub(super) fn picker_rect(area: Rect, picker: &Picker) -> Rect {
+    let width = match picker.kind {
+        PickerKind::Move { .. } => 40,
+        PickerKind::Exclude => 70,
+    };
+    centered_rect(
+        width,
+        (picker.items.len() as u16 + 4).min(area.height),
+        area,
+    )
 }
 
 fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker, state: &AppState) {
     let theme = &state.theme;
-    let popup = picker_rect(area, picker.items.len());
+    let popup = picker_rect(area, picker);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(theme.accent))
-        .title(" Move to workspace ");
+        .title(match picker.kind {
+            PickerKind::Move { .. } => " Move to workspace ",
+            PickerKind::Exclude => " Excluded folders ",
+        });
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1594,7 +1659,10 @@ fn draw_picker(frame: &mut Frame, area: Rect, picker: &Picker, state: &AppState)
         .collect();
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        " Enter move · Esc cancel",
+        match picker.kind {
+            PickerKind::Move { .. } => " Enter move · Esc cancel",
+            PickerKind::Exclude => " Enter apply · Esc cancel",
+        },
         Style::new().fg(theme.muted).italic(),
     ));
     frame.render_widget(Paragraph::new(lines), inner);

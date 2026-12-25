@@ -12,7 +12,7 @@ use cove::index::SessionIndex;
 use cove::output::{DEFAULT_LIST_LIMIT, print_sessions_json, print_sessions_table};
 use cove::search::SearchEngine;
 use cove::stats::print_stats;
-use cove::tui::{ThemeMode, TuiExit, run_tui};
+use cove::tui::{Exclusions, ThemeMode, TuiExit, run_tui};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum ImageProtocolArg {
@@ -47,6 +47,18 @@ struct Args {
     /// Filter by directory substring.
     #[arg(short, long)]
     directory: Option<String>,
+
+    /// Hide every chat from this folder and its subfolders, then exit.
+    #[arg(long, value_name = "DIR")]
+    exclude: Option<String>,
+
+    /// Show an excluded folder's chats again, then exit.
+    #[arg(long, value_name = "DIR", conflicts_with = "exclude")]
+    include: Option<String>,
+
+    /// Print the excluded folders, then exit.
+    #[arg(long, conflicts_with_all = ["exclude", "include"])]
+    excluded: bool,
 
     /// List sessions to stdout instead of opening the TUI.
     #[arg(long = "list", visible_alias = "no-tui")]
@@ -120,6 +132,25 @@ fn main() -> Result<()> {
         print!("{}", include_str!("../skills/cove/SKILL.md"));
         return Ok(());
     }
+    if let Some(folder) = args.exclude.as_deref().or(args.include.as_deref()) {
+        let exclude = args.exclude.is_some();
+        let changed = Exclusions::load()
+            .set(folder, exclude)
+            .with_context(|| format!("failed to update excluded folders for {folder}"))?;
+        match (exclude, changed) {
+            (true, true) => println!("Excluded {folder}"),
+            (true, false) => println!("{folder} is already excluded"),
+            (false, true) => println!("Included {folder} again"),
+            (false, false) => println!("{folder} was not excluded (see cove --excluded)"),
+        }
+        return Ok(());
+    }
+    if args.excluded {
+        for folder in Exclusions::load().folders() {
+            println!("{folder}");
+        }
+        return Ok(());
+    }
     validate_pagination_args(&args)?;
     let query = args.query.clone().unwrap_or_default();
 
@@ -164,24 +195,40 @@ fn main() -> Result<()> {
     if args.list_only || args.json {
         let index = refreshed_index(args.no_refresh)?;
         let engine = SearchEngine::from_index(index);
-        let total = engine
+        let exclusions = Exclusions::load();
+        let filtering = !exclusions.folders().is_empty();
+        let mut total = engine
             .count_result(&query, args.agent.as_deref(), args.directory.as_deref())
             .context("search failed")?;
         let offset = args.offset.unwrap_or(0);
-        let limit = if args.all {
-            total.saturating_sub(offset)
-        } else {
-            args.limit.unwrap_or(DEFAULT_LIST_LIMIT)
+        let limit = args.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+        // Excluded folders are dropped here, so page only after filtering.
+        let (fetch_offset, fetch_limit) = match (filtering, args.all) {
+            (true, _) => (0, total),
+            (false, true) => (offset, total.saturating_sub(offset)),
+            (false, false) => (offset, limit),
         };
-        let results = engine
+        let mut results = engine
             .search_result_with_offset(
                 &query,
                 args.agent.as_deref(),
                 args.directory.as_deref(),
-                offset,
-                limit,
+                fetch_offset,
+                fetch_limit,
             )
             .context("search failed")?;
+        if filtering {
+            results.retain(|session| !exclusions.hides(&session.directory));
+            total = results.len();
+        }
+        let limit = if args.all {
+            total.saturating_sub(offset)
+        } else {
+            limit
+        };
+        if filtering {
+            results = results.into_iter().skip(offset).take(limit).collect();
+        }
         if args.json {
             print_sessions_json(&results, total, offset, limit, args.yolo)?;
         } else {

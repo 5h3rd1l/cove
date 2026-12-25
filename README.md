@@ -60,6 +60,16 @@ cove --list          print your chats instead of opening the app
 
 ![Cove in the light theme](assets/screenshots/overview-light.png)
 
+## Excluding folders
+
+Press `Alt+E` to hide every chat from the selected chat's folder, subfolders included, or to bring an excluded folder back. Excluding your home folder hides only the chats started directly in it. From the shell:
+
+```sh
+cove --exclude ~/Downloads/scratch
+cove --include ~/Downloads/scratch
+cove --excluded
+```
+
 ## Your chats are never touched
 
 Cove only *reads* your agents' history. Workspaces, names and the trash live in one small file, `~/.local/state/cove/state.json`. Deleting something in Cove never deletes a chat from Claude, Codex or opencode, and `claude --resume` keeps working for everything. A scratch chat (`Ctrl+I`) works the same way: the agent still writes its own session file as it always would, Cove just hides it from the list afterward.
@@ -75,6 +85,7 @@ Cove only *reads* your agents' history. Workspaces, names and the trash live in 
 | `F3` or drag | move the chat to a workspace |
 | `F4` | new workspace |
 | `F8` or `Delete` | delete (in **Deleted**: `F8` restores, `Delete` erases for good) |
+| `Alt+E` | exclude the chat's folder, or include one again |
 | `Ctrl+O` | hide or show the workspace list |
 | `Ctrl+I` or `Alt+I` | scratch chat: a fresh session, hidden as soon as you close it |
 | `F1` | every shortcut |

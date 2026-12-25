@@ -35,6 +35,34 @@ mod text;
 mod theme;
 mod workspaces;
 
+/// Folders whose chats Cove hides, for the command line.
+pub struct Exclusions(workspaces::Workspaces);
+
+impl Exclusions {
+    #[must_use]
+    pub fn load() -> Self {
+        Self(workspaces::Workspaces::load())
+    }
+
+    #[must_use]
+    pub fn folders(&self) -> Vec<String> {
+        self.0.excluded().map(ToString::to_string).collect()
+    }
+
+    #[must_use]
+    pub fn hides(&self, directory: &str) -> bool {
+        self.0.is_excluded(directory)
+    }
+
+    /// Returns false if the folder already was in the requested state.
+    ///
+    /// # Errors
+    /// If the path cannot be resolved or the state file cannot be written.
+    pub fn set(&mut self, directory: &str, excluded: bool) -> std::io::Result<bool> {
+        self.0.set_excluded(directory, excluded)
+    }
+}
+
 use images::AgentImages;
 use input::handle_key;
 use layout::ScrollTarget;
